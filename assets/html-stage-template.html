@@ -1,0 +1,412 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SeedAudio 1.5 · 16:9 Deterministic HTML Explainer Stage</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    :root {
+      --bg: #05070e;
+      --panel: rgba(9, 14, 26, 0.78);
+      --border: rgba(148, 163, 184, 0.22);
+      --accent: #e6be6a;
+      --cyan: #38bdf8;
+      --text: #e2e8f0;
+      --muted: #94a3b8;
+    }
+    html, body {
+      width: 100%; height: 100%; overflow: hidden;
+      background: var(--bg); color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+      user-select: none;
+    }
+    .viewport {
+      width: 100vw; height: 100vh;
+      display: flex; align-items: center; justify-content: center;
+      background: radial-gradient(circle at center, #0c1222 0%, #04060b 100%);
+    }
+    .stage-wrap {
+      position: relative;
+      width: min(100vw, calc(100vh * 16 / 9));
+      height: min(100vh, calc(100vw * 9 / 16));
+      background: #060912;
+      box-shadow: 0 28px 80px rgba(0, 0, 0, 0.75);
+      overflow: hidden;
+    }
+    canvas#stage { width: 100%; height: 100%; display: block; }
+
+    /* Export mode hides every interactive overlay cleanly */
+    .stage-wrap.export-mode .hud { display: none !important; }
+
+    .audio-pill {
+      position: absolute; top: 16px; right: 18px; z-index: 20;
+      display: flex; align-items: center; gap: 8px;
+      padding: 6px 14px; border-radius: 999px;
+      background: var(--panel); border: 1px solid var(--border);
+      backdrop-filter: blur(12px); font-size: 12px; color: var(--muted);
+      cursor: pointer; transition: border-color .2s, color .2s;
+    }
+    .audio-pill:hover, .audio-pill.loaded { border-color: rgba(230, 190, 106, 0.6); color: var(--text); }
+
+    .controls {
+      position: absolute; left: 18px; right: 18px; bottom: 16px; z-index: 20;
+      display: flex; align-items: center; gap: 12px;
+      padding: 10px 14px; border-radius: 12px;
+      background: var(--panel); border: 1px solid var(--border);
+      backdrop-filter: blur(12px);
+      transition: opacity .3s ease;
+    }
+    .controls.hidden { opacity: 0; pointer-events: none; }
+    .btn {
+      background: rgba(30, 41, 59, 0.8); color: var(--text);
+      border: 1px solid var(--border); border-radius: 8px;
+      padding: 6px 12px; font-size: 12px; cursor: pointer;
+    }
+    .btn:hover { border-color: rgba(230, 190, 106, 0.55); }
+    .btn.active { border-color: var(--accent); color: var(--accent); }
+    .timeline {
+      flex: 1; height: 6px; border-radius: 999px;
+      background: rgba(148, 163, 184, 0.25); cursor: pointer; position: relative;
+    }
+    .timeline-fill {
+      height: 100%; width: 0%; border-radius: 999px;
+      background: linear-gradient(90deg, var(--cyan), var(--accent));
+    }
+    .timecode {
+      font-family: "SF Mono", Menlo, monospace; font-size: 12px; color: var(--muted);
+      min-width: 92px; text-align: right;
+    }
+    .drop-overlay {
+      position: absolute; inset: 16px; z-index: 40;
+      display: none; align-items: center; justify-content: center;
+      border: 2px dashed rgba(230, 190, 106, 0.75); border-radius: 16px;
+      background: rgba(6, 10, 22, 0.86); color: var(--accent); font-size: 20px;
+    }
+    .drop-overlay.active { display: flex; }
+  </style>
+</head>
+<body>
+  <div class="viewport">
+    <div class="stage-wrap" id="stageWrap">
+      <canvas id="stage" width="1920" height="1080"></canvas>
+
+      <div class="audio-pill hud" id="audioPill">
+        <span id="audioPillText">拖入或点击挂载 SeedAudio 音轨 (.wav / .mp3)</span>
+      </div>
+
+      <div class="controls hud" id="controls">
+        <button class="btn" id="playPauseBtn">播放</button>
+        <button class="btn" id="replayBtn">重播</button>
+        <div class="timeline" id="timeline"><div class="timeline-fill" id="timelineFill"></div></div>
+        <span class="timecode" id="timecode">00.0s / 30.0s</span>
+        <button class="btn active" id="subtitleBtn">字幕</button>
+        <button class="btn" id="loadAudioBtn">挂载音频</button>
+      </div>
+
+      <div class="drop-overlay hud" id="dropOverlay">松开鼠标，挂载 SeedAudio 1.5 音轨</div>
+      <input type="file" id="audioInput" accept="audio/*" hidden />
+      <audio id="audioEl" preload="auto"></audio>
+    </div>
+  </div>
+
+  <script>
+    (() => {
+      // ============================================================
+      // 1. Stage Configuration (edit DURATION & SUBTITLES per project)
+      // ============================================================
+      const W = 1920;
+      const H = 1080;
+      const DURATION = 30.0;
+
+      // Sync these timestamps with actual SeedAudio speech timing
+      const SUBTITLES = [
+        { start: 0.6,  end: 5.4,  text: "开场钩子台词（0.6s - 5.4s）" },
+        { start: 5.8,  end: 11.8, text: "第二幕：展示混乱或核心问题" },
+        { start: 12.2, end: 19.6, text: "第三幕：核心机制揭晓，画面进入秩序" },
+        { start: 20.0, end: 25.2, text: "第四幕：数据推进 → 突然静音转折" },
+        { start: 25.8, end: 29.6, text: "第五幕：一句话收尾定格" }
+      ];
+
+      // ============================================================
+      // 2. Deterministic Math & Easing Helpers
+      // ============================================================
+      const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+      const lerp = (a, b, t) => a + (b - a) * t;
+      const invLerp = (a, b, v) => clamp((v - a) / (b - a), 0, 1);
+      const easeOutCubic = t => 1 - Math.pow(1 - t, 3);
+      const easeInOutCubic = t => t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+
+      function mulberry32(seed) {
+        return function () {
+          let t = (seed += 0x6d2b79f5);
+          t = Math.imul(t ^ (t >>> 15), t | 1);
+          t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+          return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+        };
+      }
+
+      // Deterministic starfield particles (reproducible across headless frames)
+      const rng = mulberry32(20261130);
+      const STARS = Array.from({ length: 90 }, () => ({
+        x: rng() * W,
+        y: rng() * H,
+        r: 0.8 + rng() * 1.6,
+        phase: rng() * Math.PI * 2,
+        speed: 0.4 + rng() * 0.8
+      }));
+
+      const canvas = document.getElementById("stage");
+      const ctx = canvas.getContext("2d");
+
+      // ============================================================
+      // 3. Background, HUD Tag & Safe Subtitle Zone
+      // ============================================================
+      function drawBackground(t) {
+        const bg = ctx.createRadialGradient(W * 0.5, H * 0.46, 60, W * 0.5, H * 0.5, W * 0.72);
+        bg.addColorStop(0, "#0c1428");
+        bg.addColorStop(1, "#05070e");
+        ctx.fillStyle = bg;
+        ctx.fillRect(0, 0, W, H);
+
+        for (const s of STARS) {
+          const a = 0.14 + 0.18 * (0.5 + 0.5 * Math.sin(t * s.speed + s.phase));
+          ctx.fillStyle = `rgba(186, 230, 253, ${a.toFixed(3)})`;
+          ctx.beginPath();
+          ctx.arc(s.x, s.y, s.r, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+
+      function drawActTag(label, rightText, alpha = 1) {
+        if (alpha <= 0.001) return;
+        ctx.save();
+        ctx.globalAlpha = alpha;
+        ctx.fillStyle = "#e6be6a";
+        ctx.beginPath();
+        ctx.arc(64, 60, 4.5, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.font = '600 22px "SF Mono", Menlo, monospace';
+        ctx.fillStyle = "rgba(203, 213, 225, 0.85)";
+        ctx.textAlign = "left";
+        ctx.textBaseline = "middle";
+        ctx.fillText(label, 84, 60);
+
+        if (rightText) {
+          ctx.font = '500 18px "SF Mono", Menlo, monospace';
+          ctx.fillStyle = "rgba(148, 163, 184, 0.55)";
+          ctx.textAlign = "right";
+          ctx.fillText(rightText, W - 72, 60);
+        }
+        ctx.restore();
+      }
+
+      function drawSubtitle(t, enabled) {
+        if (!enabled) return;
+        const item = SUBTITLES.find(s => t >= s.start && t <= s.end);
+        if (!item) return;
+
+        const fadeIn = easeOutCubic(invLerp(item.start, item.start + 0.18, t));
+        const fadeOut = 1 - easeOutCubic(invLerp(item.end - 0.18, item.end, t));
+        const alpha = Math.min(fadeIn, fadeOut);
+        if (alpha <= 0.001) return;
+
+        ctx.save();
+        ctx.globalAlpha = alpha;
+        ctx.font = '600 36px -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif';
+        const metrics = ctx.measureText(item.text);
+        const padX = 30;
+        const boxW = metrics.width + padX * 2;
+        const boxH = 62;
+        const boxX = (W - boxW) / 2;
+        const boxY = H - 110;
+
+        ctx.fillStyle = "rgba(5, 8, 18, 0.72)";
+        ctx.beginPath();
+        ctx.roundRect(boxX, boxY, boxW, boxH, 12);
+        ctx.fill();
+
+        ctx.fillStyle = "#f8fafc";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText(item.text, W / 2, boxY + boxH / 2 + 1);
+        ctx.restore();
+      }
+
+      // ============================================================
+      // 4. Replace drawScenes(t) With Your Custom Story Visuals
+      //    Keep all artwork above y = 910 so it never collides with subtitles.
+      // ============================================================
+      function drawScenes(t) {
+        const progress = clamp(t / DURATION, 0, 1);
+        drawActTag("SEEDAUDIO STAGE TEMPLATE", `${t.toFixed(1)}s / ${DURATION.toFixed(1)}s`);
+
+        // Minimal demo pulse ring (replace with your 4–6 act visuals)
+        const pulse = 0.5 + 0.5 * Math.sin(t * 2.2);
+        ctx.save();
+        ctx.strokeStyle = `rgba(230, 190, 106, ${0.25 + 0.35 * pulse})`;
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        ctx.arc(W / 2, H * 0.45, 110 + 18 * pulse, 0, Math.PI * 2);
+        ctx.stroke();
+
+        ctx.font = '700 68px "SF Mono", Menlo, monospace';
+        ctx.fillStyle = "#e6be6a";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText(`t = ${t.toFixed(2)}s`, W / 2, H * 0.45);
+
+        // Progress hairline
+        ctx.fillStyle = "rgba(56, 189, 248, 0.75)";
+        ctx.fillRect(W * 0.25, H * 0.62, W * 0.5 * progress, 4);
+        ctx.restore();
+      }
+
+      // ============================================================
+      // 5. Playback Engine & Deterministic Export Hook
+      // ============================================================
+      let currentTime = 0;
+      let isPlaying = false;
+      let hasAudio = false;
+      let showSubtitles = true;
+      let lastRafTs = null;
+
+      const stageWrap = document.getElementById("stageWrap");
+      const audioEl = document.getElementById("audioEl");
+      const audioInput = document.getElementById("audioInput");
+      const audioPill = document.getElementById("audioPill");
+      const audioPillText = document.getElementById("audioPillText");
+      const playPauseBtn = document.getElementById("playPauseBtn");
+      const replayBtn = document.getElementById("replayBtn");
+      const subtitleBtn = document.getElementById("subtitleBtn");
+      const loadAudioBtn = document.getElementById("loadAudioBtn");
+      const timeline = document.getElementById("timeline");
+      const timelineFill = document.getElementById("timelineFill");
+      const timecode = document.getElementById("timecode");
+      const dropOverlay = document.getElementById("dropOverlay");
+
+      function renderFrame(t) {
+        drawBackground(t);
+        drawScenes(t);
+        drawSubtitle(t, showSubtitles);
+      }
+
+      function updateUI() {
+        playPauseBtn.textContent = isPlaying ? "暂停" : "播放";
+        timelineFill.style.width = `${(clamp(currentTime / DURATION, 0, 1) * 100).toFixed(2)}%`;
+        timecode.textContent = `${currentTime.toFixed(1).padStart(4, "0")}s / ${DURATION.toFixed(1)}s`;
+      }
+
+      function seek(sec) {
+        currentTime = clamp(sec, 0, DURATION);
+        if (hasAudio && isFinite(audioEl.duration)) {
+          audioEl.currentTime = Math.min(currentTime, audioEl.duration);
+        }
+        renderFrame(currentTime);
+        updateUI();
+      }
+
+      function play() {
+        if (currentTime >= DURATION - 0.05) currentTime = 0;
+        isPlaying = true;
+        lastRafTs = null;
+        if (hasAudio) {
+          audioEl.currentTime = Math.min(currentTime, isFinite(audioEl.duration) ? audioEl.duration : DURATION);
+          audioEl.play().catch(() => {});
+        }
+        updateUI();
+      }
+
+      function pause() {
+        isPlaying = false;
+        if (hasAudio) audioEl.pause();
+        updateUI();
+      }
+
+      function tick(ts) {
+        if (isPlaying) {
+          if (hasAudio && !audioEl.paused && !audioEl.ended) {
+            currentTime = clamp(audioEl.currentTime, 0, DURATION);
+          } else if (lastRafTs !== null) {
+            currentTime += (ts - lastRafTs) / 1000;
+          }
+          lastRafTs = ts;
+          if (currentTime >= DURATION) {
+            currentTime = DURATION;
+            pause();
+          }
+          renderFrame(currentTime);
+          updateUI();
+        }
+        requestAnimationFrame(tick);
+      }
+
+      function handleAudioFile(file) {
+        if (!file) return;
+        audioEl.src = URL.createObjectURL(file);
+        audioEl.load();
+        hasAudio = true;
+        audioPill.classList.add("loaded");
+        audioPillText.textContent = `已挂音轨 · ${file.name}`;
+        seek(0);
+      }
+
+      playPauseBtn.addEventListener("click", () => (isPlaying ? pause() : play()));
+      replayBtn.addEventListener("click", () => { seek(0); play(); });
+      subtitleBtn.addEventListener("click", () => {
+        showSubtitles = !showSubtitles;
+        subtitleBtn.classList.toggle("active", showSubtitles);
+        renderFrame(currentTime);
+      });
+      loadAudioBtn.addEventListener("click", () => audioInput.click());
+      audioPill.addEventListener("click", () => audioInput.click());
+      audioInput.addEventListener("change", e => handleAudioFile(e.target.files?.[0]));
+
+      timeline.addEventListener("pointerdown", e => {
+        const rect = timeline.getBoundingClientRect();
+        seek(clamp((e.clientX - rect.left) / rect.width, 0, 1) * DURATION);
+      });
+
+      stageWrap.addEventListener("dragover", e => { e.preventDefault(); dropOverlay.classList.add("active"); });
+      stageWrap.addEventListener("dragleave", e => { if (!stageWrap.contains(e.relatedTarget)) dropOverlay.classList.remove("active"); });
+      stageWrap.addEventListener("drop", e => {
+        e.preventDefault();
+        dropOverlay.classList.remove("active");
+        handleAudioFile(e.dataTransfer?.files?.[0]);
+      });
+
+      window.addEventListener("keydown", e => {
+        if (e.code === "Space") { e.preventDefault(); isPlaying ? pause() : play(); }
+        else if (e.key === "r" || e.key === "R") { seek(0); play(); }
+        else if (e.key === "c" || e.key === "C") { subtitleBtn.click(); }
+        else if (e.key === "ArrowLeft") { seek(currentTime - 1); }
+        else if (e.key === "ArrowRight") { seek(currentTime + 1); }
+      });
+
+      // Deterministic export hook consumed by scripts/render_html_video.py
+      window.__STAGE__ = {
+        duration: DURATION,
+        renderAt(sec) {
+          isPlaying = false;
+          currentTime = clamp(sec, 0, DURATION);
+          renderFrame(currentTime);
+        }
+      };
+
+      const params = new URLSearchParams(window.location.search);
+      if (params.get("export") === "1") stageWrap.classList.add("export-mode");
+      if (params.get("sub") === "0") { showSubtitles = false; subtitleBtn.classList.remove("active"); }
+      if (params.has("t")) {
+        const target = parseFloat(params.get("t"));
+        if (!isNaN(target)) currentTime = clamp(target, 0, DURATION);
+      }
+
+      renderFrame(currentTime);
+      updateUI();
+      requestAnimationFrame(tick);
+      if (params.get("autoplay") === "1") play();
+    })();
+  </script>
+</body>
+</html>
