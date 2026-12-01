@@ -1,15 +1,19 @@
 #!/usr/bin/env python3
 """
-Deterministic HTML Canvas Animation + SeedAudio 1.5 Audio -> 1080p MP4 Renderer
+Deterministic HTML Stage (Canvas or Multi-Asset Showcase) + SeedAudio -> 1080p MP4 Renderer
 
 Zero pip dependencies: uses only Python 3 standard library + local Chrome/Chromium
 (via Chrome DevTools Protocol) + FFmpeg.
 
 The target HTML page should support:
   - ?export=1 query flag to hide interactive HUD/controls
-  - window.__STAGE__.renderAt(seconds) (preferred) OR ?t=<seconds> seek parameter
+  - window.__STAGE__.renderAtAsync(seconds) (preferred for async frame images)
+    OR window.__STAGE__.renderAt(seconds) OR ?t=<seconds> seek parameter
+  - Optional: window.__STAGE__.preloadAll() -> Promise (called once before frame loop)
+  - Optional: window.__STAGE__.renderCoverAsync(seconds) -> Promise (used with --cover-time)
 
 Usage:
+  # Classic Canvas explainer (PNG pipe)
   python3 scripts/render_html_video.py \
     --html index.html \
     --audio generated.wav \
@@ -17,6 +21,17 @@ Usage:
     --duration 30 \
     --fps 30 \
     --fade-out 0.35
+
+  # Multi-asset showcase montage (fast JPEG pipe + auto-captured embedded MP4 cover)
+  python3 scripts/render_html_video.py \
+    --html index.html \
+    --audio assets/master-90s.m4a \
+    --output showcase-1080p.mp4 \
+    --duration 97.93 \
+    --fps 30 \
+    --format jpeg \
+    --cover-time 10.25 \
+    --cover-out cover.jpg
 """
 
 from __future__ import annotations
@@ -69,6 +84,12 @@ def find_free_port() -> int:
 class QuietHTTPHandler(http.server.SimpleHTTPRequestHandler):
     def log_message(self, format, *args):
         pass
+
+    def copyfile(self, source, outputfile):
+        try:
+            super().copyfile(source, outputfile)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
 
 def start_static_server(directory: Path) -> tuple[http.server.ThreadingHTTPServer, int]:
@@ -262,6 +283,29 @@ def main() -> int:
     parser.add_argument("--fade-out", type=float, default=0.35, help="Audio fade-out duration in seconds at clip end (default: 0.35, 0 to disable)")
     parser.add_argument("--no-subtitles", action="store_true", help="Pass ?sub=0 to disable built-in HTML subtitles")
     parser.add_argument("--crf", type=int, default=18, help="H.264 CRF quality (default: 18, lower is higher quality)")
+    parser.add_argument(
+        "--format",
+        choices=("png", "jpeg"),
+        default="png",
+        help="Screenshot pipe format (png for crisp vector Canvas, jpeg for fast multi-video showcase renders; default: png)",
+    )
+    parser.add_argument("--jpeg-quality", type=int, default=93, help="JPEG quality 1-100 when --format=jpeg (default: 93)")
+    parser.add_argument(
+        "--cover-time",
+        type=float,
+        default=None,
+        help="Capture a clean cover frame at this timestamp (seconds) via renderCoverAsync/cover-shot and embed it as MP4 attached_pic",
+    )
+    parser.add_argument(
+        "--cover-image",
+        default=None,
+        help="Path to an existing JPG/PNG cover image to embed as MP4 attached_pic (ignored if --cover-time is set)",
+    )
+    parser.add_argument(
+        "--cover-out",
+        default=None,
+        help="Optional output path to also save the captured cover JPG when --cover-time is set",
+    )
     args = parser.parse_args()
 
     html_path = Path(args.html).resolve()
@@ -326,16 +370,20 @@ def main() -> int:
         cdp.call("Page.navigate", {"url": page_url})
         time.sleep(1.0)
 
-        # Wait for fonts and stage hook
+        # Wait for fonts and inspect stage hooks
         stage_info = cdp.call(
             "Runtime.evaluate",
             {
                 "expression": """
                     (async () => {
                       if (document.fonts && document.fonts.ready) await document.fonts.ready;
+                      const st = window.__STAGE__ || null;
                       return {
-                        hasStage: Boolean(window.__STAGE__ && typeof window.__STAGE__.renderAt === 'function'),
-                        duration: window.__STAGE__ ? Number(window.__STAGE__.duration || 0) : 0
+                        hasAsyncRender: Boolean(st && typeof st.renderAtAsync === 'function'),
+                        hasSyncRender: Boolean(st && typeof st.renderAt === 'function'),
+                        hasPreload: Boolean(st && typeof st.preloadAll === 'function'),
+                        hasCoverRender: Boolean(st && typeof st.renderCoverAsync === 'function'),
+                        duration: st ? Number(st.duration || 0) : 0
                       };
                     })()
                 """,
@@ -344,9 +392,23 @@ def main() -> int:
             },
         )["result"]["value"]
 
-        has_stage_hook = bool(stage_info.get("hasStage"))
+        has_async_render = bool(stage_info.get("hasAsyncRender"))
+        has_sync_render = bool(stage_info.get("hasSyncRender"))
+        has_preload = bool(stage_info.get("hasPreload"))
+        has_cover_render = bool(stage_info.get("hasCoverRender"))
         stage_duration = float(stage_info.get("duration") or 0.0)
         audio_duration = probe_duration(audio_path) if audio_path else None
+
+        if has_preload:
+            print("Preloading stage assets via window.__STAGE__.preloadAll()...")
+            cdp.call(
+                "Runtime.evaluate",
+                {
+                    "expression": "window.__STAGE__.preloadAll()",
+                    "awaitPromise": True,
+                    "returnByValue": False,
+                },
+            )
 
         duration = args.duration or (stage_duration if stage_duration > 0 else audio_duration)
         if not duration or duration <= 0:
@@ -358,13 +420,86 @@ def main() -> int:
                 f"trimming audio cleanly at {duration:.2f}s (removes trailing tail / watermark)."
             )
 
+        cover_temp_path: Optional[Path] = None
+        embed_cover_path: Optional[Path] = None
+        if args.cover_time is not None:
+            print(f"Capturing clean cover frame at t={args.cover_time:.2f}s...")
+            if has_cover_render:
+                cdp.call(
+                    "Runtime.evaluate",
+                    {
+                        "expression": f"window.__STAGE__.renderCoverAsync({args.cover_time:.6f})",
+                        "awaitPromise": True,
+                        "returnByValue": False,
+                    },
+                )
+            elif has_async_render:
+                cdp.call(
+                    "Runtime.evaluate",
+                    {
+                        "expression": (
+                            f"(async () => {{ document.body.classList.add('cover-shot'); "
+                            f"await window.__STAGE__.renderAtAsync({args.cover_time:.6f}); }})()"
+                        ),
+                        "awaitPromise": True,
+                        "returnByValue": False,
+                    },
+                )
+            elif has_sync_render:
+                cdp.call(
+                    "Runtime.evaluate",
+                    {
+                        "expression": (
+                            f"document.body.classList.add('cover-shot'); "
+                            f"window.__STAGE__.renderAt({args.cover_time:.6f});"
+                        ),
+                        "returnByValue": False,
+                    },
+                )
+            else:
+                cdp.call("Page.navigate", {"url": f"{page_url}&t={args.cover_time:.6f}"})
+                time.sleep(0.2)
+
+            cov_shot = cdp.call(
+                "Page.captureScreenshot",
+                {"format": "jpeg", "quality": 95, "fromSurface": True},
+            )
+            cover_bytes = base64.b64decode(cov_shot["data"])
+            if args.cover_out:
+                embed_cover_path = Path(args.cover_out).resolve()
+                embed_cover_path.parent.mkdir(parents=True, exist_ok=True)
+                embed_cover_path.write_bytes(cover_bytes)
+            else:
+                cover_temp_path = Path(user_data_dir) / "cover.jpg"
+                cover_temp_path.write_bytes(cover_bytes)
+                embed_cover_path = cover_temp_path
+
+            # Remove cover-shot mode before main video render
+            cdp.call(
+                "Runtime.evaluate",
+                {"expression": "document.body.classList.remove('cover-shot');", "returnByValue": False},
+            )
+        elif args.cover_image:
+            cand = Path(args.cover_image).resolve()
+            if not cand.exists():
+                raise RuntimeError(f"Cover image not found: {cand}")
+            embed_cover_path = cand
+
+        render_mode = (
+            "window.__STAGE__.renderAtAsync"
+            if has_async_render
+            else ("window.__STAGE__.renderAt" if has_sync_render else "?t= reload")
+        )
         total_frames = int(round(duration * args.fps))
         print(
-            f"Rendering {total_frames} frames ({duration:.2f}s @ {args.fps}fps, {args.width}x{args.height}) "
-            f"via {'window.__STAGE__.renderAt' if has_stage_hook else '?t= reload'}..."
+            f"Rendering {total_frames} frames ({duration:.2f}s @ {args.fps}fps, {args.width}x{args.height}, {args.format}) "
+            f"via {render_mode}..."
         )
 
-        # Build FFmpeg command reading raw PNG frames via stdin
+        raw_out_path = out_path.with_suffix(".raw.mp4") if embed_cover_path else out_path
+        pipe_vcodec = "mjpeg" if args.format == "jpeg" else "png"
+
+        # Build FFmpeg command reading raw PNG/JPEG frames via stdin
         ffmpeg_cmd = [
             "ffmpeg",
             "-y",
@@ -373,7 +508,7 @@ def main() -> int:
             "-f",
             "image2pipe",
             "-vcodec",
-            "png",
+            pipe_vcodec,
             "-r",
             str(args.fps),
             "-i",
@@ -420,14 +555,27 @@ def main() -> int:
                 ]
             )
 
-        ffmpeg_cmd.append(str(out_path))
+        ffmpeg_cmd.append(str(raw_out_path))
         ffmpeg_proc = subprocess.Popen(ffmpeg_cmd, stdin=subprocess.PIPE)
         assert ffmpeg_proc.stdin is not None
+
+        shot_params: dict = {"format": args.format, "fromSurface": True}
+        if args.format == "jpeg":
+            shot_params["quality"] = args.jpeg_quality
 
         t0 = time.time()
         for frame in range(total_frames):
             t_sec = frame / args.fps
-            if has_stage_hook:
+            if has_async_render:
+                cdp.call(
+                    "Runtime.evaluate",
+                    {
+                        "expression": f"window.__STAGE__.renderAtAsync({t_sec:.6f})",
+                        "awaitPromise": True,
+                        "returnByValue": False,
+                    },
+                )
+            elif has_sync_render:
                 cdp.call(
                     "Runtime.evaluate",
                     {
@@ -439,22 +587,65 @@ def main() -> int:
                 cdp.call("Page.navigate", {"url": f"{page_url}&t={t_sec:.6f}"})
                 time.sleep(0.05)
 
-            shot = cdp.call("Page.captureScreenshot", {"format": "png", "fromSurface": True})
-            png_bytes = base64.b64decode(shot["data"])
-            ffmpeg_proc.stdin.write(png_bytes)
+            shot = cdp.call("Page.captureScreenshot", shot_params)
+            frame_bytes = base64.b64decode(shot["data"])
+            ffmpeg_proc.stdin.write(frame_bytes)
 
             if (frame + 1) % max(1, args.fps * 5) == 0 or frame + 1 == total_frames:
                 elapsed = time.time() - t0
                 pct = (frame + 1) * 100.0 / total_frames
-                print(f"  [{pct:5.1f}%] {frame + 1}/{total_frames} frames ({elapsed:.1f}s)")
+                fps_real = (frame + 1) / max(elapsed, 0.01)
+                print(f"  [{pct:5.1f}%] {frame + 1}/{total_frames} frames ({fps_real:.1f} fps, {elapsed:.1f}s)")
 
         ffmpeg_proc.stdin.close()
         rc = ffmpeg_proc.wait()
         if rc != 0:
             raise RuntimeError(f"FFmpeg exited with code {rc}")
 
+        if embed_cover_path:
+            print(f"Embedding cover stream ({embed_cover_path.name}) into MP4...")
+            cover_cmd = [
+                "ffmpeg",
+                "-y",
+                "-loglevel",
+                "error",
+                "-i",
+                str(raw_out_path),
+                "-i",
+                str(embed_cover_path),
+                "-map",
+                "0:v:0",
+            ]
+            if audio_path:
+                cover_cmd.extend(["-map", "0:a:0"])
+            cover_cmd.extend(
+                [
+                    "-map",
+                    "1:v:0",
+                    "-c:v:0",
+                    "copy",
+                ]
+            )
+            if audio_path:
+                cover_cmd.extend(["-c:a", "copy"])
+            cover_cmd.extend(
+                [
+                    "-c:v:1",
+                    "mjpeg",
+                    "-disposition:v:1",
+                    "attached_pic",
+                    "-movflags",
+                    "+faststart",
+                    str(out_path),
+                ]
+            )
+            subprocess.run(cover_cmd, check=True)
+            raw_out_path.unlink(missing_ok=True)
+
         size_mb = out_path.stat().st_size / (1024 * 1024)
         print(f"Done: {out_path} ({size_mb:.2f} MB)")
+        if args.cover_out and embed_cover_path:
+            print(f"Cover: {embed_cover_path}")
         return 0
 
     finally:

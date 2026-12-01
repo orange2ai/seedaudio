@@ -19,6 +19,7 @@
 - **纯文生音（全能配音）**：双人自然播客（带插话/笑声/留白，干掉播音腔）、武侠悬疑广播剧、十国语言街头声景、四种方言喜剧、快节奏科普解说，单次最高直出 6 分钟。
 - **视频重配音与声音分离**：根据画面切点重写广告配音与音效（支持跨境出海英/小语种）、跨语种锁音色口播、以及最多 6 条独立音轨的声音分离。
 - **HTML 动画 + SeedAudio 一体化出片**：自带 `1920x1080` 确定性 Canvas 舞台模板，同时输出声画分镜表、卡点提示词和交互预览页；拿到 SeedAudio 音频后，一条命令自动裁掉平台尾音、做淡出并逐帧渲染合成 1080p MP4。
+- **多素材混剪介绍短视频（HTML 预览 → 1080p 成片 + 封面）**：把多段实拍/重配视频、A/B 对比切片、纯音频波形卡和个人口播旁白装进 16:9 HTML 交互舞台，先在浏览器里审片微调，再用预解码 30fps 帧序列彻底消灭无头浏览器黑屏，支持精选未播高光静帧、自动截取无字幕电影感封面并无损写进 MP4 封面流。
 
 ## 安装
 
@@ -44,17 +45,27 @@ ln -s "$(pwd)/seedaudio" ~/.cola/skills/seedaudio
   > 用 seedaudio 看下这条 15 秒咖啡广告的镜头切点，写一条美式英文出海重配提示词，画面上的中文字幕不要读
 - **做 HTML 动画科普视频 + 配音合成**
   > 用 seedaudio 做一个 30 秒讲黎曼猜想的 HTML 动画和配套 SeedAudio 提示词；等我把音频生成回来，你帮我合成 1080p MP4
+- **做 90 秒多素材实测混剪短视频（先网页预览，满意再导成片）**
+  > 用 seedaudio 把我桌面上这几段实测视频、音频和我的口播旁白做成 90 秒 HTML 交互预览舞台；我看完没问题再导出无黑屏 1080p MP4，并把开场大景 + 标题那一帧自动嵌成视频封面
 
 ## 独立命令行工具
 
-仓库里自带两个可直接执行的零依赖脚本：
+仓库里自带三个可直接执行的零依赖脚本：
 
 ```bash
 # 1. 提示词体检：查 10000 字符上限、时间轴连续性、语速密度（防 3 秒塞 20 字）、抽象词与分轨禁语
 python3 scripts/check_prompt.py my_prompt.txt
 python3 scripts/check_prompt.py references/templates.md --all-blocks
 
-# 2. HTML 动画 + SeedAudio 音频一键渲染 1080p MP4（自动裁尾音 + 淡出）
+# 2. 混剪视频切片预处理：查/修片头黑帧 + 抽 30fps 确定性帧序列 + 挑中段高光静帧
+python3 scripts/prep_showcase_clips.py \
+  --out-dir assets \
+  --fps 30 \
+  --fix-lead-black \
+  hero=assets/clip_hero.mp4@3.2 \
+  left=assets/clip_left.mp4@2.5
+
+# 3. HTML 舞台 + 音频一键渲染 1080p MP4（支持 Canvas PNG 管道 / 混剪快 JPEG 管道 + 自动截封面嵌 MP4）
 python3 scripts/render_html_video.py \
   --html index.html \
   --audio generated.wav \
@@ -62,22 +73,34 @@ python3 scripts/render_html_video.py \
   --duration 30 \
   --fps 30 \
   --fade-out 0.35
+
+python3 scripts/render_html_video.py \
+  --html index.html \
+  --audio assets/master-90s.m4a \
+  --output showcase-1080p.mp4 \
+  --duration 97.93 \
+  --fps 30 \
+  --format jpeg \
+  --cover-time 10.25 \
+  --cover-out cover.jpg
 ```
 
 ## 目录结构
 
 ```text
 seedaudio/
-├── SKILL.md                             # Agent 主入口（三大工作流 + 提示词心法）
+├── SKILL.md                             # Agent 主入口（四大工作流 + 提示词心法）
 ├── references/
 │   ├── prompt-craft.md                  # 四种模式、参数上限、语速校准与避坑细则
 │   ├── templates.md                     # 6 套实测通过的复制即用范本
-│   └── html-video-workflow.md           # HTML 动画声画卡点、波形对齐与验收清单
+│   ├── html-video-workflow.md           # HTML Canvas 动画声画卡点、波形对齐与验收清单
+│   └── showcase-montage-workflow.md     # 60–120s 多素材混剪短视频、零黑屏双模态渲染与封面指南
 ├── assets/
 │   └── html-stage-template.html         # 1920x1080 确定性 Canvas 舞台模板（支持拖拽音频预览 + 导出钩子）
 └── scripts/
     ├── check_prompt.py                  # 零依赖提示词体检脚本
-    └── render_html_video.py             # 零 pip 依赖 CDP 逐帧渲染 + FFmpeg 合成脚本
+    ├── prep_showcase_clips.py           # 零依赖切片预处理（修片头黑帧 + 30fps 抽帧 + 高光静帧）
+    └── render_html_video.py             # 零 pip 依赖 CDP 逐帧渲染 + 封面截取嵌入 + FFmpeg 合成脚本
 ```
 
 ## 提示词核心心法（速查）

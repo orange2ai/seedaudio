@@ -1,16 +1,18 @@
 ---
 name: seedaudio
 description: >
-  Direct and produce complete multi-track audio and synced HTML explainer videos
-  for SeedAudio 1.5 (即梦 SeedAudio 1.5). Covers writing timeline-based prompts
-  for text-to-audio (文生音: podcasts, audio dramas, multi-language, dialects,
-  brand ads, narrations), video dubbing/re-scoring (视频重配音), audio stem
-  separation (声音分离), and end-to-end HTML Canvas animation + SeedAudio
-  voice/SFX/BGM synchronization and MP4 rendering. Use when the user asks to
-  write SeedAudio prompts, make AI podcasts/radio dramas/commercial dubs,
-  re-score or localize a video, build an animated HTML explainer video paired
-  with SeedAudio audio, check prompt timing density, or mux HTML animations
-  with generated audio into an MP4.
+  Direct and produce complete multi-track audio, synced HTML Canvas explainer
+  videos, and multi-asset showcase montage videos for SeedAudio 1.5 (即梦
+  SeedAudio 1.5). Covers writing timeline-based prompts for text-to-audio
+  (文生音: podcasts, audio dramas, multi-language, dialects, brand ads,
+  narrations), video dubbing/re-scoring (视频重配音), audio stem separation
+  (声音分离), HTML Canvas animation + SeedAudio voice/SFX/BGM synchronization,
+  and 60–120s multi-clip interactive HTML showcase videos with zero-black-frame
+  pre-decoded MP4 export and embedded cover extraction. Use when the user asks
+  to write SeedAudio prompts, make AI podcasts/radio dramas/commercial dubs,
+  re-score or localize a video, build an animated HTML explainer or multi-clip
+  demo showcase video, check prompt timing density, or render an HTML stage
+  with audio into a 1080p MP4 with an embedded cover.
 ---
 
 # SeedAudio 1.5 Director
@@ -28,7 +30,8 @@ Determine which mode fits the user's request before writing anything:
 | Podcast, radio drama, audiobook, dialects, multi-language, standalone narration | 全能配音 (Text / Reference Audio) | **Workflow A: Text-to-Audio** |
 | Re-dubbing a commercial/video, fixing messy audio, changing mood, cross-language localization | 全能配音 (Reference Video) or 视频翻译 | **Workflow B: Video Dubbing & Stem Separation** |
 | Splitting voices / SFX / BGM into separate stems for editing | 声音分离 | **Workflow B: Stem Separation** |
-| Making a 20s–90s animated explainer video (HTML Canvas + SeedAudio voice/SFX/BGM → MP4) | 全能配音 + HTML Stage + FFmpeg | **Workflow C: HTML Explainer Video** |
+| Making a 20s–60s pure Canvas animated explainer (HTML Canvas + single SeedAudio track → MP4) | 全能配音 + HTML Stage + FFmpeg | **Workflow C: HTML Explainer Video** |
+| Making a 60s–120s multi-asset showcase/review video mixing real video clips, A/B dub comparisons, audio waveforms, and host narration (HTML preview → 1080p MP4 + cover) | Narration + Multi-Clip HTML Stage + Pre-Decoded Frame Export | **Workflow D: Multi-Asset Showcase Video** |
 
 ---
 
@@ -141,11 +144,73 @@ Once the user generates the audio in SeedAudio 1.5 and hands back the `.wav`/`.m
 
 ---
 
+## Workflow D: Multi-Asset Showcase / Demo Montage Video (多素材混剪介绍短视频)
+
+Use this workflow when combining **multiple real video clips, A/B dubbing comparisons, audio-only demos, animated typography, and personal/AI host narration** into a polished 60–120s product or model showcase video — with a browser-playable HTML preview stage before final MP4 export.
+
+Read [references/showcase-montage-workflow.md](./references/showcase-montage-workflow.md) for the complete 6-act pacing guide, dual-mode HTML markup, and visual QA checklist.
+
+### Step 1: Narration + Offline Master Audio (`master.m4a` + `timeline.json`)
+
+1. **Write energetic, spoken narration** (not stiff article prose) across 4–6 clear acts: Hook + Title → Bidirectional / Dual-Screen Demos → Before/After A/B Comparison → Audio-Visual Sync Highlight → Pure Audio Visualizer Cards → Pricing / CTA Close.
+2. **Give real demos 5–8 seconds each** (stretch 60s → 90s rather than rushing clips), and double-check that translation/dubbing demos actually play the **target-language dubbed segment**, not the untranslated intro.
+3. **Generate one cohesive narration track** (via SeedAudio 1.5 with reference voice or TTS with SRT timestamps), slice at natural silence boundaries, interleave the demo clips' original audio, add subtle bed music + whoosh transitions **only under the narrator's voice** (drop BGM completely during demo playback), normalize into `assets/master.m4a`, and emit `timeline.json`.
+
+### Step 2: Pre-Decode Clips & Eliminate Black Frames
+
+Never rely on raw `<video>.currentTime` seeking inside headless Chrome during export — concurrent seeks regularly produce black boxes or frozen frames, and unplayed videos resting on frame 0 often sit on a black fade-in.
+
+Run the bundled clip preparation script before building or exporting the stage:
+
+```bash
+python3 scripts/prep_showcase_clips.py \
+  --out-dir assets \
+  --fps 30 \
+  --fix-lead-black \
+  hero=assets/clip_hero.mp4@3.2 \
+  left=assets/clip_left.mp4@2.5 \
+  right=assets/clip_right.mp4@2.0
+```
+
+This checks every clip with FFmpeg `blackdetect`, repairs any leading black frames without changing clip duration, extracts deterministic 30fps JPEG sequences (`assets/frames/<id>/%04d.jpg`), saves a curated mid-clip highlight poster (`assets/posters/<id>.jpg`), and writes `assets/clips_manifest.json`.
+
+### Step 3: Build the Dual-Mode HTML Preview Stage (`index.html`)
+
+- **Interactive preview mode (browser):** Play real `<video>` synced to `master.m4a` while active; whenever a clip is idle/unplayed, show its curated mid-clip highlight `<img>` poster (never frame 0). Include play/pause, timeline scrubbing, and act jump pills so the user can approve pacing and clip choices before export.
+- **Export mode (`?export=1`):** Hide `<video>` via `body.export-mode video { display: none !important }`. Expose:
+  - `window.__STAGE__.preloadAll()` — preloads posters before rendering.
+  - `window.__STAGE__.renderAtAsync(t)` — swaps each visible card's `<img>` to the exact pre-decoded frame JPEG (or highlight poster when idle) and awaits `img.decode()`.
+  - `window.__STAGE__.renderCoverAsync(t)` — adds `body.cover-shot` (hiding HUD and subtitles) and renders the hero cover frame cleanly.
+
+### Step 4: Render 1080p MP4 + Embed Clean Cover + Visual QA
+
+```bash
+python3 scripts/render_html_video.py \
+  --html index.html \
+  --audio assets/master.m4a \
+  --output Showcase-1080p.mp4 \
+  --duration 97.93 \
+  --fps 30 \
+  --format jpeg \
+  --jpeg-quality 93 \
+  --cover-time 10.25 \
+  --cover-out Showcase-Cover.jpg
+```
+
+Before delivering, always verify:
+1. `ffprobe` confirms `h264 1920x1080` + `aac` + `mjpeg` (`attached_pic=1`) and a realistic file size.
+2. Contact sheets (`tile=4x4`) across every multi-video act and across the whole video show **zero black boxes** both before playback and during playback.
+3. The extracted cover JPG shows the exact intended hero frame with crisp title text and zero HUD/subtitle clutter.
+
+---
+
 ## Bundled Resources
 
 - [references/prompt-craft.md](./references/prompt-craft.md) — Official SeedAudio 1.5 modes, parameter limits, negative constraints, and annotated official examples.
 - [references/templates.md](./references/templates.md) — Six battle-tested copy-paste templates (suspense drama, 10-language soundscape, 4-dialect comedy, vocal performance, fast-paced explainer, natural two-host podcast).
 - [references/html-video-workflow.md](./references/html-video-workflow.md) — End-to-end guide for HTML Canvas + SeedAudio synchronization, waveform alignment, and visual QA checklist.
+- [references/showcase-montage-workflow.md](./references/showcase-montage-workflow.md) — End-to-end guide for 60–120s multi-asset HTML showcase videos, zero-black-frame pre-decoded rendering, curated posters, cover capture, and contact-sheet QA.
 - [assets/html-stage-template.html](./assets/html-stage-template.html) — Ready-to-customize 1920x1080 Canvas stage with drag-and-drop audio preview and `window.__STAGE__` export hook.
 - `scripts/check_prompt.py` — Validates prompt length, timeline continuity/overlaps, speaking-rate density, and vague-word anti-patterns.
-- `scripts/render_html_video.py` — Drives headless Chrome/Chromium via CDP to capture deterministic frames from `index.html`, trims/fades the SeedAudio track, and muxes into H.264/AAC MP4.
+- `scripts/prep_showcase_clips.py` — Runs `blackdetect`, repairs leading black frames in place without duration drift, extracts 30fps JPEG frame sequences, and generates curated mid-clip highlight posters + `clips_manifest.json`.
+- `scripts/render_html_video.py` — Drives headless Chrome/Chromium via CDP (`renderAt` or `renderAtAsync` + `preloadAll`), supports PNG or fast JPEG piping, trims/fades the audio track, captures a clean cover frame (`--cover-time`), and muxes into H.264/AAC MP4 with an embedded `attached_pic` cover stream.
